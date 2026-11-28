@@ -99,20 +99,38 @@ def extract_search_tokens(query: str) -> list[str]:
     return tokens[:8]
 
 
+def _effective_overlap(chunk_size: int, chunk_overlap: int) -> int:
+    """Clamp overlap to a valid non-negative window strictly smaller than chunk_size."""
+    if chunk_overlap <= 0 or chunk_size <= 1:
+        return 0
+    if chunk_overlap >= chunk_size:
+        return chunk_size // 2
+    return chunk_overlap
+
+
+def _min_stitch_overlap(overlap: int) -> int:
+    """Minimum character match required to safely deduplicate overlapping chunk tails."""
+    if overlap <= 0:
+        return 0
+    return 20 if overlap >= 20 else max(4, overlap // 2)
+
+
 def _stitch_overlapping_chunks(chunks: list[str], overlap: int) -> str:
     """Join chunked text while dropping the duplicated overlap tails."""
     if not chunks:
         return ""
     out = chunks[0]
+    min_ol = _min_stitch_overlap(overlap)
     for nxt in chunks[1:]:
         if not nxt:
             continue
-        max_ol = min(len(out), len(nxt), max(overlap + 80, 40))
+        max_ol = min(len(out), len(nxt), max(overlap + 80, 40)) if min_ol > 0 else 0
         matched = 0
-        for k in range(max_ol, 19, -1):
-            if out[-k:] == nxt[:k]:
-                matched = k
-                break
+        if min_ol > 0:
+            for k in range(max_ol, min_ol - 1, -1):
+                if out[-k:] == nxt[:k]:
+                    matched = k
+                    break
         out = out + nxt[matched:] if matched else f"{out}\n\n{nxt}"
     return out
 
@@ -158,12 +176,19 @@ def chunk_text(
     chunk_overlap: int = 150,
 ) -> list[str]:
     """Split text intelligently using markdown headers, paragraphs, sentences, and overlap."""
-    clean_text = text.strip()
-    if len(clean_text) <= chunk_size:
-        return [clean_text] if clean_text else []
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive.")
 
-    # Split into sections by markdown headers or paragraphs
-    sections = re.split(r"(\n#{1,6}\s+[^\n]+\n|\n\n+)", clean_text)
+    clean_text = text.strip()
+    if not clean_text:
+        return []
+    if len(clean_text) <= chunk_size:
+        return [clean_text]
+
+    effective_overlap = _effective_overlap(chunk_size, chunk_overlap)
+
+    # Split into sections by paragraph breaks or before markdown headers
+    sections = re.split(r"(\n\n+|\n(?=#{1,6}\s+))", clean_text)
     blocks: list[str] = []
     current_block = ""
 
@@ -183,27 +208,39 @@ def chunk_text(
     # Build overlapping chunks from blocks
     chunks: list[str] = []
     accum = ""
+    step = max(1, chunk_size - effective_overlap)
+    min_stitch = _min_stitch_overlap(effective_overlap)
 
     for block in blocks:
         if len(block) > chunk_size:
+            # Flush pending accumulator before splitting oversized block to preserve source order
+            if accum.strip():
+                chunks.append(accum.strip())
+                accum = ""
             # Fallback split for huge unbroken blocks (e.g. large code or continuous lines)
-            step = max(chunk_size - chunk_overlap, 100)
             for i in range(0, len(block), step):
                 sub = block[i : i + chunk_size].strip()
                 if sub:
                     chunks.append(sub)
+                if i + chunk_size >= len(block):
+                    break
         else:
             if not accum:
                 accum = block
-            elif len(accum) + len(block) + 1 <= chunk_size:
+            elif len(accum) + 2 + len(block) <= chunk_size:
                 accum = f"{accum}\n\n{block}"
             else:
-                chunks.append(accum)
-                # Keep tail for overlap
-                overlap_text = accum[-chunk_overlap:] if len(accum) > chunk_overlap else accum
-                accum = f"{overlap_text}\n\n{block}"
+                chunks.append(accum.strip())
+                # Keep tail for overlap only when it fits within chunk_size and can stitch cleanly
+                max_fit = chunk_size - len(block) - 2
+                overlap_len = min(effective_overlap, len(accum), max_fit)
+                if min_stitch > 0 and overlap_len >= min_stitch:
+                    overlap_text = accum[-overlap_len:].lstrip()
+                    accum = f"{overlap_text}\n\n{block}" if len(overlap_text) >= min_stitch else block
+                else:
+                    accum = block
 
-    if accum.strip() and (not chunks or chunks[-1] != accum):
+    if accum.strip():
         chunks.append(accum.strip())
 
     return chunks or [clean_text]
@@ -835,8 +872,11 @@ class BrainManager:
         if len(clean_content) > config.MAX_DOCUMENT_CHARS:
             raise ValueError(f"Document content exceeds {config.MAX_DOCUMENT_CHARS} characters.")
 
-        c_size = chunk_size or config.CHUNK_SIZE_DEFAULT
-        c_overlap = chunk_overlap or config.CHUNK_OVERLAP_DEFAULT
+        c_size = config.CHUNK_SIZE_DEFAULT if chunk_size is None else int(chunk_size)
+        raw_overlap = config.CHUNK_OVERLAP_DEFAULT if chunk_overlap is None else int(chunk_overlap)
+        if c_size <= 0:
+            raise ValueError("chunk_size must be positive.")
+        c_overlap = _effective_overlap(c_size, raw_overlap)
 
         # Split into chunks
         chunks = chunk_text(clean_content, chunk_size=c_size, chunk_overlap=c_overlap)
@@ -861,6 +901,7 @@ class BrainManager:
                 "document_title": clean_title,
                 "chunk_index": idx,
                 "total_chunks": total_chunks,
+                "chunk_overlap": c_overlap,
                 "text": chunk,
                 "category": category.strip().lower(),
                 "tags": clean_tags,
@@ -963,7 +1004,8 @@ class BrainManager:
         chunks_data.sort(key=lambda x: x.get("chunk_index", 0))
         texts = [c.get("text", "") for c in chunks_data]
         meta = chunks_data[0]
-        overlap = config.CHUNK_OVERLAP_DEFAULT
+        raw_overlap = meta.get("chunk_overlap")
+        overlap = config.CHUNK_OVERLAP_DEFAULT if raw_overlap is None else int(raw_overlap)
 
         return {
             "document_id": meta.get("document_id"),
